@@ -81,3 +81,70 @@ pub fn extract_deflate<R: Read, W: Write>(
 
     Ok(hasher.finalize())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Cursor;
+
+    #[test]
+    fn deflate_decompress_roundtrip() {
+        let input = b"hello";
+        let mut compressed = Vec::new();
+        let mut enc = DeflateEncoder::new(&mut compressed, Compression::default());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap();
+
+        let mut reader = Cursor::new(compressed.as_slice());
+        let mut output = Vec::new();
+        let crc = extract_deflate(
+            &mut reader,
+            &mut output,
+            compressed.len() as u64,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(&output, input);
+        assert_eq!(crc, crc32fast::hash(input));
+    }
+
+    #[test]
+    fn deflate_rejects_missing_stream_end_and_keeps_unexpected_eof() {
+        let input = b"hello world hello world hello world";
+        let mut compressed = Vec::new();
+        let mut enc = DeflateEncoder::new(&mut compressed, Compression::default());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap();
+
+        let truncated = &compressed[..compressed.len() - 1];
+        let mut reader = Cursor::new(truncated);
+        let mut out = Vec::new();
+        let err = extract_deflate(
+            &mut reader,
+            &mut out,
+            truncated.len() as u64,
+            u64::MAX,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AlzError::InflateFailed(_)));
+
+        let mut short_reader = Cursor::new(truncated);
+        let mut out2 = Vec::new();
+        let err2 = extract_deflate(
+            &mut short_reader,
+            &mut out2,
+            compressed.len() as u64,
+            u64::MAX,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err2, AlzError::Io(ref io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+    }
+}

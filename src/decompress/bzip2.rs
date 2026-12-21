@@ -352,3 +352,69 @@ impl BitWriter {
         self.data
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bzip2_decompress_roundtrip() {
+        let alz_bz2: &[u8] = &[
+            0x44, 0x4c, 0x5a, 0x01, 0x00, 0x00, 0x03, 0x23, 0x00, 0x80, 0x00, 0x0c, 0x89, 0x21,
+            0x00, 0x40, 0x00, 0x44, 0x06, 0x69, 0x08, 0x60, 0x43, 0x6d, 0x02, 0xa8, 0x4f, 0x44,
+            0x4c, 0x5a, 0x02,
+        ];
+        let mut reader = Cursor::new(alz_bz2);
+        let mut output = Vec::new();
+        let crc = extract_bzip2(
+            &mut reader,
+            &mut output,
+            alz_bz2.len() as u64,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(&output, b"hello world");
+        assert_eq!(crc, crc32fast::hash(b"hello world"));
+    }
+
+    #[test]
+    fn bzip2_respects_compressed_size_bound_and_limit() {
+        let alz_bz2: &[u8] = &[
+            0x44, 0x4c, 0x5a, 0x01, 0x00, 0x00, 0x03, 0x23, 0x00, 0x80, 0x00, 0x0c, 0x89, 0x21,
+            0x00, 0x40, 0x00, 0x44, 0x06, 0x69, 0x08, 0x60, 0x43, 0x6d, 0x02, 0xa8, 0x4f, 0x44,
+            0x4c, 0x5a, 0x02,
+        ];
+        let mut combined = alz_bz2.to_vec();
+        combined.extend_from_slice(b"TRAILING_ADJACENT_BYTES");
+
+        let mut reader = Cursor::new(combined.as_slice());
+        let mut output = Vec::new();
+        extract_bzip2(
+            &mut reader,
+            &mut output,
+            alz_bz2.len() as u64,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(&output, b"hello world");
+
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(&rest, b"TRAILING_ADJACENT_BYTES");
+
+        let mut empty = Cursor::new(b"" as &[u8]);
+        let mut out_err = Vec::new();
+        let err = extract_bzip2(
+            &mut empty,
+            &mut out_err,
+            256 * 1024 * 1024 + 1,
+            u64::MAX,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AlzError::Bzip2Failed(_)));
+    }
+}

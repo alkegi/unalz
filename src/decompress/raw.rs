@@ -45,3 +45,19 @@ pub fn extract_raw<R: Read, W: Write>(
 
     Ok(hasher.finalize())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn raw_decompress_roundtrip() {
+        let data = b"hello world";
+        let mut reader = Cursor::new(data.as_slice());
+        let mut output = Vec::new();
+        let crc = extract_raw(&mut reader, &mut output, data.len() as u64, u64::MAX, None).unwrap();
+        assert_eq!(&output, data);
+        assert_eq!(crc, crc32fast::hash(data));
+    }
+}
