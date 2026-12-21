@@ -11,7 +11,7 @@
 
 use std::io::Write;
 
-use unalz::decompress::bzip2::extract_bzip2;
+use unalz::AlzArchive;
 
 const BZ_BLOCK_MAGIC: u64 = 0x314159265359; // 48-bit
 const BZ_EOS_MAGIC: u64 = 0x177245385090; // 48-bit
@@ -139,12 +139,34 @@ fn gen_data(n: usize, seed: u32) -> Vec<u8> {
     d
 }
 
+fn wrap_bzip2_alz(payload: &[u8], declared_uncomp: u64, crc: u32) -> Vec<u8> {
+    let name = b"data.bin";
+    let mut a: Vec<u8> = vec![0x41, 0x4c, 0x5a, 0x01, 0x0a, 0x00, 0x00, 0x00];
+    a.extend_from_slice(&[0x42, 0x4c, 0x5a, 0x01]);
+    a.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    a.push(0x20);
+    a.extend_from_slice(&0u32.to_le_bytes());
+    a.push(0x80); // 8-byte sizes
+    a.push(0x00);
+    a.push(0x01); // Bzip2
+    a.push(0x00);
+    a.extend_from_slice(&crc.to_le_bytes());
+    a.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    a.extend_from_slice(&declared_uncomp.to_le_bytes());
+    a.extend_from_slice(name);
+    a.extend_from_slice(payload);
+    a.extend_from_slice(&[0x43, 0x4c, 0x5a, 0x01]);
+    a.extend_from_slice(&[0u8; 12]);
+    a.extend_from_slice(&[0x43, 0x4c, 0x5a, 0x02]);
+    a.extend_from_slice(&[0u8; 16]);
+    a
+}
+
 fn roundtrip(data: &[u8]) -> Vec<u8> {
-    let alz = std_to_alz(&compress_std(data));
-    let mut out = Vec::new();
-    let mut rd = std::io::Cursor::new(&alz);
-    extract_bzip2(&mut rd, &mut out, alz.len() as u64, u64::MAX, None).expect("extract_bzip2");
-    out
+    let alz_payload = std_to_alz(&compress_std(data));
+    let arc_bytes = wrap_bzip2_alz(&alz_payload, data.len() as u64, crc32fast::hash(data));
+    let mut archive = AlzArchive::from_bytes(arc_bytes).expect("open ALZ");
+    archive.read_entry(0, None).expect("read bzip2 entry")
 }
 
 #[test]
@@ -174,10 +196,10 @@ fn various_sizes_roundtrip() {
 fn output_cap_is_enforced() {
     // Extraction must stop once more than the declared size is produced.
     let data = gen_data(2_000_000, 7);
-    let alz = std_to_alz(&compress_std(&data));
-    let mut out = Vec::new();
-    let mut rd = std::io::Cursor::new(&alz);
-    let err = extract_bzip2(&mut rd, &mut out, alz.len() as u64, 1000, None).is_err();
+    let alz_payload = std_to_alz(&compress_std(&data));
+    let arc_bytes = wrap_bzip2_alz(&alz_payload, 1000, 0);
+    let mut archive = AlzArchive::from_bytes(arc_bytes).unwrap();
+    let err = archive.read_entry(0, None).is_err();
     assert!(
         err,
         "expected UncompressedSizeExceeded when output exceeds cap"

@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use unalz::archive::AlzArchive;
+use unalz::{AlzArchive, ExtractOptions};
 
 // (archive, password, &[(path, len, crc)])
 #[allow(clippy::type_complexity)] // a test-data table, not a public API type
@@ -82,7 +82,8 @@ fn samples_extract_and_verify() {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        unalz::extract::extract_all(&mut archive, &tmp, *pwd, false, true)
+        archive
+            .extract_all(&tmp, &ExtractOptions::new().password(*pwd))
             .unwrap_or_else(|e| panic!("{arc}: extract failed: {e}"));
 
         for (name, len, crc) in *expected {

@@ -260,7 +260,7 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
     assert_eq!(res.status.code(), Some(0));
     assert_eq!(fs::read(out0.join("hello.txt")).unwrap(), b"hi");
 
-    // 1: ONLY on truncated archive (both full and selective on truncated entry).
+    // 3: ONLY on truncated archive (both full and selective on truncated entry).
     let trunc_path = scratch.path().join("trunc.alz");
     fs::write(&trunc_path, build_truncated_two_entry_alz()).unwrap();
 
@@ -272,7 +272,7 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(res.status.code(), Some(1));
+    assert_eq!(res.status.code(), Some(3));
     assert_eq!(fs::read(out1.join("first.txt")).unwrap(), b"hello");
 
     let out1_sel = scratch.path().join("out1_sel");
@@ -284,17 +284,17 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(res.status.code(), Some(1));
+    assert_eq!(res.status.code(), Some(3));
 
-    // 2: missing archive.
+    // 1: missing archive.
     let res = Command::new(BIN)
         .arg(scratch.path().join("missing.alz"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(res.status.code(), Some(2));
+    assert_eq!(res.status.code(), Some(1));
 
-    // 2: corrupt archive on disk.
+    // 1: corrupt archive on disk.
     let corrupt_path = scratch.path().join("corrupt.alz");
     fs::write(&corrupt_path, b"not an alz archive").unwrap();
     let res = Command::new(BIN)
@@ -304,9 +304,9 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(res.status.code(), Some(2));
+    assert_eq!(res.status.code(), Some(1));
 
-    // 2: corrupt archive via stdin.
+    // 1: corrupt archive via stdin.
     let mut child = Command::new(BIN)
         .args(["-q", "-"])
         .stdin(Stdio::piped())
@@ -315,9 +315,9 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .spawn()
         .unwrap();
     child.stdin.as_mut().unwrap().write_all(b"corrupt").unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(2));
+    assert_eq!(child.wait().unwrap().code(), Some(1));
 
-    // 2: unmatched FILE operand.
+    // 1: unmatched FILE operand.
     let res = Command::new(BIN)
         .args(["-q", "-d"])
         .arg(scratch.path().join("out_unmatched"))
@@ -326,9 +326,9 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(res.status.code(), Some(2));
+    assert_eq!(res.status.code(), Some(1));
 
-    // 2: encrypted archive via stdin without --password (never touches /dev/tty).
+    // 1: encrypted archive via stdin without --password (never touches /dev/tty).
     let enc_bytes = fs::read(fixture("zip20.alz")).unwrap();
     let mut child = Command::new(BIN)
         .args(["-q", "-d"])
@@ -340,9 +340,9 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .spawn()
         .unwrap();
     child.stdin.as_mut().unwrap().write_all(&enc_bytes).unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(2));
+    assert_eq!(child.wait().unwrap().code(), Some(1));
 
-    // 2: encrypted archive with wrong --password (never touches /dev/tty).
+    // 1: encrypted archive with wrong --password (never touches /dev/tty).
     let res = Command::new(BIN)
         .args(["-q", "-P", "wrong", "-d"])
         .arg(scratch.path().join("out_wrong_pw"))
@@ -350,7 +350,7 @@ fn cli_exit_codes_contract_never_blocks_on_tty() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(res.status.code(), Some(2));
+    assert_eq!(res.status.code(), Some(1));
 
     // 2: invalid CLI arguments.
     let res = Command::new(BIN)
@@ -384,7 +384,7 @@ fn black_box_path_safety_and_control_char_sanitization() {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert_eq!(res.status.code(), Some(2));
+        assert_eq!(res.status.code(), Some(1));
     }
     assert!(!scratch.path().join("escape.txt").exists());
 
@@ -392,7 +392,7 @@ fn black_box_path_safety_and_control_char_sanitization() {
     let ctrl_alz = build_store_alz(b"hi\x1b[2J\n.txt", 0x20, b"clean");
     let arc_ctrl = scratch.path().join("ctrl.alz");
     fs::write(&arc_ctrl, &ctrl_alz).unwrap();
-    let archive = AlzArchive::open(arc_ctrl.to_str().unwrap()).unwrap();
+    let archive = AlzArchive::open(&arc_ctrl).unwrap();
     assert_eq!(archive.entries[0].file_name, "hi[2J.txt");
     let res = Command::new(BIN)
         .args(["-q", "-d"])
@@ -426,7 +426,7 @@ fn black_box_path_safety_and_control_char_sanitization() {
                 .stdin(Stdio::null())
                 .output()
                 .unwrap();
-            assert_eq!(res.status.code(), Some(2));
+            assert_eq!(res.status.code(), Some(1));
         }
         assert!(!outside.join("pwn.txt").exists());
         assert_eq!(fs::read(&victim).unwrap(), b"safe");
