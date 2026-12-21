@@ -1,13 +1,23 @@
 //! CP949/EUC-KR filename and password conversion.
 
-/// Convert CP949/EUC-KR encoded filename bytes to a UTF-8 string.
+/// Convert CP949/EUC-KR encoded filename bytes to a UTF-8 string, stripping
+/// control characters (NUL, newlines, terminal escapes) that a crafted archive
+/// could smuggle into filenames.
 pub fn cp949_to_utf8(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
+    let decoded = match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (cow, _encoding_used, _had_errors) = encoding_rs::EUC_KR.decode(bytes);
+            cow.into_owned()
+        }
+    };
+    sanitize_control_chars(&decoded)
+}
 
-    let (cow, _encoding_used, _had_errors) = encoding_rs::EUC_KR.decode(bytes);
-    cow.into_owned()
+/// Strip control characters (`c.is_control()`: NUL, CR, LF, ESC, etc.) from a
+/// decoded filename.
+pub fn sanitize_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Encode a password string to CP949/EUC-KR bytes for ZIP key derivation.
@@ -40,6 +50,13 @@ mod tests {
     #[test]
     fn test_empty() {
         assert_eq!(cp949_to_utf8(b""), "");
+    }
+
+    #[test]
+    fn test_control_chars_stripped() {
+        assert_eq!(cp949_to_utf8(b"ev\x00il\x1b[2J\r\n.txt"), "evil[2J.txt");
+        // CP949 bytes around control characters still decode cleanly.
+        assert_eq!(cp949_to_utf8(b"\xc7\xd1\x1b\xb1\xdb"), "한글");
     }
 
     #[test]
