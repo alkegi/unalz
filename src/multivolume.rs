@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{AlzError, AlzResult};
 
@@ -30,6 +30,45 @@ impl Volume {
     }
 }
 
+/// Build the continuation volume path for volume `index` (`1..MAX_VOLUMES`),
+/// preserving arbitrary non-UTF-8 OS path bytes on Unix.
+fn continuation_volume_path(base: &Path, index: usize) -> Option<PathBuf> {
+    let letter = b'a' + ((index - 1) / 100) as u8;
+    let num = (index - 1) % 100;
+    let suffix = format!("{}{num:02}", letter as char);
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let bytes = base.as_os_str().as_bytes();
+        if bytes.len() < 4 {
+            return None;
+        }
+        // Only rewrite the trailing 3 bytes when they follow '.' (e.g. `.alz`)
+        // or are ASCII bytes so we never split a multi-byte UTF-8 character.
+        let cut = bytes.len() - 3;
+        if !bytes[cut..].is_ascii() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        out.extend_from_slice(&bytes[..cut]);
+        out.extend_from_slice(suffix.as_bytes());
+        Some(PathBuf::from(OsString::from_vec(out)))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let path_str = base.to_str()?;
+        let cut = path_str.len().checked_sub(3)?;
+        if path_str.len() < 4 || !path_str.is_char_boundary(cut) {
+            return None;
+        }
+        Some(PathBuf::from(format!("{}{suffix}", &path_str[..cut])))
+    }
+}
+
 /// Virtual reader over multi-volume ALZ archives (.alz, .a00, .a01, ...).
 /// Transparently handles seeking and reading across volume boundaries.
 pub struct MultiVolumeReader {
@@ -40,42 +79,25 @@ pub struct MultiVolumeReader {
 }
 
 impl MultiVolumeReader {
-    /// Open a multi-volume archive starting from the given .alz path.
-    /// Discovers .a00, .a01, ... .a99, .b00, ... automatically.
+    /// Open a multi-volume archive starting from the given `.alz` path.
+    /// Discovers `.a00`, `.a01`, ... `.a99`, `.b00`, ... automatically.
     pub fn open<P: AsRef<Path>>(path: P) -> AlzResult<Self> {
         let path = path.as_ref();
-        let path_str = path.to_string_lossy().to_string();
-
-        // Multi-volume probing rewrites the trailing 3-char extension
-        // (.alz -> .a00, .a01, ...). Only treat the path as a multi-volume
-        // base when that 3-byte cut lands on a char boundary; otherwise
-        // (short names, or a cut inside a multi-byte character) open it as a
-        // single volume. Byte-slicing a str off a char boundary would panic.
-        let cut = path_str.len().wrapping_sub(3);
-        let multivol_prefix = if path_str.len() >= 4 && path_str.is_char_boundary(cut) {
-            Some(&path_str[..cut])
-        } else {
-            None
-        };
         let mut volumes = Vec::new();
 
         for i in 0..MAX_VOLUMES {
-            let vol_path = if i == 0 {
-                path_str.clone()
+            let vol_path: PathBuf = if i == 0 {
+                path.to_path_buf()
             } else {
-                match multivol_prefix {
-                    Some(prefix) => {
-                        let letter = (b'a' + ((i - 1) / 100) as u8) as char;
-                        let num = (i - 1) % 100;
-                        format!("{prefix}{letter}{num:02}")
-                    }
-                    // Not a multi-volume base name: single volume only.
+                match continuation_volume_path(path, i) {
+                    Some(p) => p,
                     None => break,
                 }
             };
 
             let file = match File::open(&vol_path) {
                 Ok(f) => f,
+                Err(e) if i == 0 => return Err(AlzError::CantOpenFile(e)),
                 Err(_) => break,
             };
 
@@ -91,14 +113,7 @@ impl MultiVolumeReader {
             });
         }
 
-        if volumes.is_empty() {
-            return Err(AlzError::CantOpenFile(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("can't open: {path_str}"),
-            )));
-        }
-
-        // Last volume has no tail.
+        // Last volume has no split trailer.
         if let Some(last) = volumes.last_mut() {
             last.tail_size = 0;
         }
@@ -131,6 +146,28 @@ impl MultiVolumeReader {
         Ok(reader)
     }
 
+    /// Create a single-volume reader from any seekable `Read + Seek` source.
+    pub fn from_reader<R: Read + Seek + 'static>(mut reader: R) -> AlzResult<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        let mut tail = [0u8; 16];
+        if len >= 16 {
+            reader.seek(SeekFrom::Start(len - 16))?;
+            reader.read_exact(&mut tail)?;
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(MultiVolumeReader {
+            volumes: vec![Volume {
+                file: Box::new(reader),
+                file_size: len,
+                header_size: 0,
+                tail_size: 0,
+            }],
+            cur_volume: 0,
+            virtual_pos: 0,
+            tail,
+        })
+    }
+
     /// Create a single-volume reader from in-memory data (e.g. stdin).
     pub fn from_bytes(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
@@ -149,6 +186,11 @@ impl MultiVolumeReader {
             virtual_pos: 0,
             tail,
         }
+    }
+
+    /// Number of discovered volumes.
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
     }
 
     /// The 16-byte end-of-archive record from the last volume.
@@ -291,6 +333,27 @@ mod tests {
 
         // Must return a Result (single-volume open), never panic.
         let _ = MultiVolumeReader::open(&path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_os_path_opens_cleanly() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("unalz_mv_nonutf8_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(OsString::from_vec(b"arch_\xff.alz".to_vec()));
+        std::fs::write(&path, [0u8; 32]).unwrap();
+
+        let mvr = MultiVolumeReader::open(&path).expect("non-UTF-8 path should open");
+        assert_eq!(mvr.total_size(), 32);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
