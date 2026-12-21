@@ -158,7 +158,9 @@ impl MultiVolumeReader {
 
     /// Total virtual data size across all volumes.
     pub fn total_size(&self) -> u64 {
-        self.volumes.iter().map(|v| v.data_size()).sum()
+        self.volumes
+            .iter()
+            .fold(0u64, |acc, v| acc.saturating_add(v.data_size()))
     }
 
     fn seek_to_virtual(&mut self, offset: u64) -> AlzResult<()> {
@@ -219,7 +221,7 @@ impl Read for MultiVolumeReader {
                 break;
             }
             total_read += n;
-            self.virtual_pos += n as u64;
+            self.virtual_pos = self.virtual_pos.saturating_add(n as u64);
         }
 
         Ok(total_read)
