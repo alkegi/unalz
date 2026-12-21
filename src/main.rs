@@ -148,14 +148,14 @@ fn main() {
         let mut data = Vec::new();
         if let Err(e) = std::io::stdin().read_to_end(&mut data) {
             eprintln!("err: {e}");
-            process::exit(1);
+            process::exit(2);
         }
         match AlzArchive::from_bytes(data) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("file open error : stdin");
                 eprintln!("err: {e}");
-                process::exit(1);
+                process::exit(2);
             }
         }
     } else {
@@ -164,7 +164,7 @@ fn main() {
             Err(e) => {
                 eprintln!("file open error : {}", cli.archive);
                 eprintln!("err: {e}");
-                process::exit(1);
+                process::exit(2);
             }
         }
     };
@@ -186,14 +186,14 @@ fn main() {
             Some(pwd.clone())
         } else if cli.archive == "-" {
             eprintln!("err: encrypted archive from stdin requires --password");
-            process::exit(1);
+            process::exit(2);
         } else {
             match rpassword::prompt_password("Enter Password : ") {
                 Ok(pwd) => Some(pwd),
                 // No TTY
                 Err(_) => {
                     eprintln!("err: encrypted archive, password required (use --password)");
-                    process::exit(1);
+                    process::exit(2);
                 }
             }
         }
@@ -207,6 +207,11 @@ fn main() {
     if !quiet {
         eprintln!("\nExtract {} to {}", cli.archive, dest_dir);
     }
+
+    let all_requested_present = cli
+        .files
+        .iter()
+        .all(|name| archive.entries.iter().any(|e| e.file_name == *name));
 
     let result = if cli.files.is_empty() {
         extract::extract_all(
@@ -236,6 +241,12 @@ fn main() {
             }
         }
         Ok(false) => {
+            if !cli.files.is_empty() && !all_requested_present {
+                if quiet {
+                    eprintln!("err: requested file not found in archive");
+                }
+                process::exit(2);
+            }
             if !quiet {
                 eprintln!("\ndone (with warnings).");
             }
