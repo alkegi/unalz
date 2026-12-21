@@ -1,10 +1,14 @@
 //! ALZ archive parsing: signatures, headers, and the file entry list.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::SystemTime;
 
-use crate::crypto::ENCR_HEADER_LEN;
-use crate::encoding::cp949_to_utf8;
+use crate::crypto::{ENCR_HEADER_LEN, ZipCrypto};
+use crate::dostime::{dos_datetime_to_string, dos_datetime_to_systime};
+use crate::encoding::{cp949_to_utf8, password_to_cp949};
 use crate::error::{AlzError, AlzResult};
+use crate::extract::{self, ExtractOptions};
 use crate::multivolume::MultiVolumeReader;
 
 // ALZ signatures (little-endian u32)
@@ -19,15 +23,20 @@ const SIG_SPLIT_MARKER: u32 = 0x035a4c43; // "CLZ\x03"
 const DESC_ENCRYPTED: u8 = 0x01;
 const DESC_DATA_DESCR: u8 = 0x08;
 
-// Entry attribute flags
+/// Read-only entry attribute bit.
 pub const ATTR_READONLY: u8 = 0x01;
+/// Hidden entry attribute bit.
 pub const ATTR_HIDDEN: u8 = 0x02;
+/// System entry attribute bit.
 pub const ATTR_SYSTEM: u8 = 0x04;
+/// Directory entry attribute bit.
 pub const ATTR_DIRECTORY: u8 = 0x10;
+/// Archive entry attribute bit.
 pub const ATTR_ARCHIVE: u8 = 0x20;
 
 /// Compression method of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompressionMethod {
     /// No compression (method byte 0).
     Store,
@@ -54,7 +63,7 @@ impl std::fmt::Display for CompressionMethod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Store => write!(f, "Store"),
-            Self::Bzip2 => write!(f, "BZip2"),
+            Self::Bzip2 => write!(f, "Bzip2"),
             Self::Deflate => write!(f, "Deflate"),
             Self::Unknown(n) => write!(f, "Unknown({n})"),
         }
@@ -64,7 +73,7 @@ impl std::fmt::Display for CompressionMethod {
 /// One file entry from the archive's local file headers.
 #[derive(Debug, Clone)]
 pub struct AlzFileEntry {
-    /// Entry path, decoded from CP949 to UTF-8.
+    /// Entry path, decoded from CP949/UTF-8 with control characters stripped.
     pub file_name: String,
     /// `ATTR_*` attribute bits.
     pub file_attribute: u8,
@@ -72,6 +81,7 @@ pub struct AlzFileEntry {
     pub file_time_date: u32,
     /// Descriptor bits (encryption, data descriptor).
     pub file_descriptor: u8,
+    /// Compression method used for this entry.
     pub compression_method: CompressionMethod,
     /// CRC-32 of the uncompressed data.
     pub file_crc: u32,
@@ -86,23 +96,36 @@ pub struct AlzFileEntry {
 }
 
 impl AlzFileEntry {
+    /// Whether this entry is encrypted with traditional ZIP encryption.
     pub fn is_encrypted(&self) -> bool {
         self.file_descriptor & DESC_ENCRYPTED != 0
     }
 
+    /// Whether this entry represents a directory.
     pub fn is_directory(&self) -> bool {
         self.file_attribute & ATTR_DIRECTORY != 0
     }
 
+    /// Whether this entry sets the data-descriptor bit.
     pub fn has_data_descriptor(&self) -> bool {
         self.file_descriptor & DESC_DATA_DESCR != 0
+    }
+
+    /// Modification timestamp converted from the DOS date/time field, if valid.
+    pub fn modified_time(&self) -> Option<SystemTime> {
+        dos_datetime_to_systime(self.file_time_date)
+    }
+
+    /// Modification timestamp formatted as `YYYY-MM-DD HH:MM:SS`.
+    pub fn modified_time_string(&self) -> String {
+        dos_datetime_to_string(self.file_time_date)
     }
 }
 
 /// A parsed ALZ archive: the volume reader plus the entry list.
 pub struct AlzArchive {
     /// Underlying reader over all volumes.
-    pub reader: MultiVolumeReader,
+    pub(crate) reader: MultiVolumeReader,
     /// File entries in archive order.
     pub entries: Vec<AlzFileEntry>,
     /// Whether any entry is encrypted.
@@ -116,9 +139,23 @@ pub struct AlzArchive {
 
 impl AlzArchive {
     /// Open and parse an archive from a path, discovering split volumes
-    /// automatically.
-    pub fn open(path: &str) -> AlzResult<Self> {
+    /// (`.a00`, `.a01`, ...) automatically.
+    pub fn open<P: AsRef<Path>>(path: P) -> AlzResult<Self> {
         let reader = MultiVolumeReader::open(path)?;
+        let mut archive = AlzArchive {
+            reader,
+            entries: Vec::new(),
+            is_encrypted: false,
+            is_data_descr: false,
+            truncated: false,
+        };
+        archive.parse()?;
+        Ok(archive)
+    }
+
+    /// Parse a single-volume archive from any seekable reader.
+    pub fn from_reader<R: Read + Seek + 'static>(reader: R) -> AlzResult<Self> {
+        let reader = MultiVolumeReader::from_reader(reader)?;
         let mut archive = AlzArchive {
             reader,
             entries: Vec::new(),
@@ -144,6 +181,137 @@ impl AlzArchive {
         Ok(archive)
     }
 
+    /// Slice of all entries in archive order.
+    pub fn entries(&self) -> &[AlzFileEntry] {
+        &self.entries
+    }
+
+    /// Number of entries in the archive.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the archive contains zero entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of discovered volumes backing this archive.
+    pub fn volume_count(&self) -> usize {
+        self.reader.volume_count()
+    }
+
+    /// Whether any entry in the archive is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.is_encrypted
+    }
+
+    /// Whether the archive index was truncated before end-of-central-directory.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Verify a password against the first encrypted entry in the archive.
+    /// Returns `Ok(true)` if the password matches or no entry is encrypted,
+    /// and `Ok(false)` if the password is wrong.
+    pub fn verify_password(&self, password: &str) -> AlzResult<bool> {
+        let pwd_bytes = password_to_cp949(password);
+        for entry in &self.entries {
+            if entry.is_encrypted() {
+                let enc_chk = entry.enc_check.as_ref().ok_or(AlzError::CorruptedFile)?;
+                let mut crypto = ZipCrypto::new(&pwd_bytes);
+                return Ok(crypto.check_header(
+                    enc_chk,
+                    entry.file_crc,
+                    entry.file_time_date,
+                    entry.has_data_descriptor(),
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Extract entry `index` directly into any [`Write`] sink, verifying CRC-32
+    /// and exact uncompressed size. Directory entries write 0 bytes and succeed.
+    pub fn extract_to<W: Write>(
+        &mut self,
+        index: usize,
+        writer: &mut W,
+        password: Option<&str>,
+    ) -> AlzResult<()> {
+        extract::extract_entry_to(self, index, writer, password)
+    }
+
+    /// Decompress entry `index` into a `Vec<u8>`, verifying CRC-32 and exact
+    /// uncompressed size. Directory entries return an empty `Vec`.
+    pub fn read_entry(&mut self, index: usize, password: Option<&str>) -> AlzResult<Vec<u8>> {
+        let entry = self.entries.get(index).ok_or(AlzError::IndexOutOfBounds {
+            index,
+            len: self.entries.len(),
+        })?;
+        if entry.is_directory() {
+            return Ok(Vec::new());
+        }
+        let cap = usize::try_from(entry.uncompressed_size.min(64 * 1024 * 1024)).unwrap_or(0);
+        let mut out = Vec::with_capacity(cap);
+        self.extract_to(index, &mut out, password)?;
+        Ok(out)
+    }
+
+    /// Verify entry `index` (decryption, decompression, size, and CRC-32)
+    /// without writing any files to disk.
+    pub fn test_entry(&mut self, index: usize, password: Option<&str>) -> AlzResult<()> {
+        let mut sink = std::io::sink();
+        self.extract_to(index, &mut sink, password)
+    }
+
+    /// Verify every entry in the archive without writing to disk.
+    /// Returns `Ok(true)` if complete, or `Ok(false)` if truncated.
+    pub fn test_all(&mut self, password: Option<&str>) -> AlzResult<bool> {
+        for i in 0..self.entries.len() {
+            match self.test_entry(i, password) {
+                Ok(()) => {}
+                Err(ref e) if e.is_truncation() => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(!self.truncated)
+    }
+
+    /// Extract entry `index` safely into `dest_dir`.
+    pub fn extract_entry_to_dir(
+        &mut self,
+        index: usize,
+        dest_dir: impl AsRef<Path>,
+        options: &ExtractOptions<'_>,
+    ) -> AlzResult<()> {
+        extract::extract_entry_to_dir(self, index, dest_dir.as_ref(), options)
+    }
+
+    /// Extract all entries safely into `dest_dir`.
+    /// Returns `Ok(true)` if all entries were extracted completely, or
+    /// `Ok(false)` if the archive was truncated and complete entries before
+    /// the cut were kept.
+    pub fn extract_all(
+        &mut self,
+        dest_dir: impl AsRef<Path>,
+        options: &ExtractOptions<'_>,
+    ) -> AlzResult<bool> {
+        extract::extract_all(self, dest_dir.as_ref(), options)
+    }
+
+    /// Extract entries matching `files` safely into `dest_dir`.
+    /// Returns `Err(AlzError::FileNotFound)` if any requested name matches no
+    /// entry, `Ok(false)` if a matched entry was truncated, or `Ok(true)`.
+    pub fn extract_files(
+        &mut self,
+        dest_dir: impl AsRef<Path>,
+        files: &[String],
+        options: &ExtractOptions<'_>,
+    ) -> AlzResult<bool> {
+        extract::extract_files(self, dest_dir.as_ref(), files, options)
+    }
+
     fn parse(&mut self) -> AlzResult<()> {
         let mut seen_alz_header = false;
         let mut seen_central_dir = false;
@@ -160,9 +328,12 @@ impl AlzArchive {
         loop {
             let sig = match self.read_u32_le() {
                 Ok(sig) => sig,
-                // A clean (or partial) end-of-data terminates parsing; any
-                // other I/O error is real and must propagate.
+                // A file shorter than the 4-byte ALZ header signature is not
+                // an ALZ archive, not a truncated one.
                 Err(AlzError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if !seen_alz_header {
+                        return Err(AlzError::NotAlzFile);
+                    }
                     // Reaching EOF here is a clean end once the central directory
                     // has been read; before that it means the index was cut off.
                     if !seen_central_dir {
@@ -178,6 +349,9 @@ impl AlzArchive {
                     seen_alz_header = true;
                 }
                 SIG_LOCAL_FILE_HEADER => {
+                    if !seen_alz_header {
+                        return Err(AlzError::NotAlzFile);
+                    }
                     if self.entries.len() as u64 >= max_entries {
                         return Err(AlzError::TooManyEntries);
                     }
@@ -194,16 +368,29 @@ impl AlzArchive {
                     }
                 }
                 SIG_CENTRAL_DIRECTORY => {
+                    if !seen_alz_header {
+                        return Err(AlzError::NotAlzFile);
+                    }
                     self.read_central_directory()?;
                     seen_central_dir = true;
                 }
                 SIG_END_OF_CENTRAL_DIR => {
+                    if !seen_alz_header {
+                        return Err(AlzError::NotAlzFile);
+                    }
                     break;
                 }
                 SIG_COMMENT => {
+                    if !seen_alz_header {
+                        return Err(AlzError::NotAlzFile);
+                    }
                     self.skip_comment_section(comment_section_size)?;
                 }
-                SIG_SPLIT_MARKER => {}
+                SIG_SPLIT_MARKER => {
+                    if !seen_alz_header {
+                        return Err(AlzError::NotAlzFile);
+                    }
+                }
                 _ => {
                     if seen_central_dir {
                         break;
@@ -222,8 +409,11 @@ impl AlzArchive {
 
     fn read_alz_header(&mut self) -> AlzResult<()> {
         let mut buf = [0u8; 4];
-        self.reader.read_exact(&mut buf)?;
-        Ok(())
+        match self.reader.read_exact(&mut buf) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(AlzError::CorruptedFile),
+            Err(e) => Err(AlzError::Io(e)),
+        }
     }
 
     fn read_local_file_header(&mut self) -> AlzResult<()> {
@@ -388,7 +578,6 @@ mod tests {
 
     #[test]
     fn totals_saturate_instead_of_overflowing() {
-        // Two u64::MAX entries must not panic under overflow-checks.
         let entries = [entry(u64::MAX, u64::MAX), entry(u64::MAX, u64::MAX)];
         let (u, c, n) = archive_totals(&entries);
         assert_eq!(u, u64::MAX);
@@ -404,11 +593,22 @@ mod tests {
 
     #[test]
     fn entry_cap_bounds() {
-        // Tiny archive: the physical bound dominates.
         assert_eq!(max_entries_for(0), 16);
         assert_eq!(max_entries_for(1400), 1400 / 14 + 16);
-        // Huge archive: the absolute ceiling dominates.
         assert_eq!(max_entries_for(u64::MAX), 1_000_000);
         assert_eq!(max_entries_for(1_000_000_000), 1_000_000);
+    }
+
+    #[test]
+    fn short_non_alz_inputs_return_not_alz_file() {
+        for bytes in [&b""[..], b"A", b"AL", b"ALZ", b"NOPE"] {
+            let err = AlzArchive::from_bytes(bytes.to_vec())
+                .err()
+                .expect("should reject non-ALZ input");
+            assert!(
+                matches!(err, AlzError::NotAlzFile),
+                "bytes {bytes:?}: expected NotAlzFile, got {err:?}"
+            );
+        }
     }
 }

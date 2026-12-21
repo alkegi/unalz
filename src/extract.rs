@@ -11,6 +11,47 @@ use crate::dostime::dos_datetime_to_systime;
 use crate::encoding::{password_to_cp949, sanitize_control_chars};
 use crate::error::{AlzError, AlzResult};
 
+/// How disk extraction behaves when a destination file already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum OverwritePolicy {
+    /// Overwrite existing regular files (pre-existing symlinks are always refused).
+    #[default]
+    Overwrite,
+    /// Leave existing regular files untouched and skip extraction of that entry.
+    Skip,
+    /// Fail with [`AlzError::AlreadyExists`] if the destination file exists.
+    Error,
+}
+
+/// Options controlling extraction to disk.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractOptions<'a> {
+    /// Optional password for encrypted entries.
+    pub password: Option<&'a str>,
+    /// Policy when a destination file already exists.
+    pub overwrite: OverwritePolicy,
+}
+
+impl<'a> ExtractOptions<'a> {
+    /// Default extraction options (no password, overwrite existing regular files).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the decryption password.
+    pub fn password(mut self, password: Option<&'a str>) -> Self {
+        self.password = password;
+        self
+    }
+
+    /// Set the overwrite policy for existing destination files.
+    pub fn overwrite(mut self, policy: OverwritePolicy) -> Self {
+        self.overwrite = policy;
+        self
+    }
+}
+
 #[cfg(unix)]
 const fn o_nofollow_flag() -> i32 {
     #[cfg(any(
@@ -168,159 +209,206 @@ impl<W: Write> Write for CountingWriter<'_, W> {
     }
 }
 
-/// Extract a single file entry from the archive.
-pub fn extract_entry(
+fn setup_crypto(entry: &AlzFileEntry, password: Option<&str>) -> AlzResult<Option<ZipCrypto>> {
+    if !entry.is_encrypted() {
+        return Ok(None);
+    }
+    let pwd = password.ok_or(AlzError::PasswordNotSet)?;
+    let enc_chk = entry.enc_check.as_ref().ok_or(AlzError::PasswordNotSet)?;
+    // ZIP keys are derived from the CP949 bytes of the password.
+    let pwd_bytes = password_to_cp949(pwd);
+    let mut c = ZipCrypto::new(&pwd_bytes);
+    if !c.check_header(
+        enc_chk,
+        entry.file_crc,
+        entry.file_time_date,
+        entry.has_data_descriptor(),
+    ) {
+        return Err(AlzError::InvalidPassword);
+    }
+    // The verify step above consumed the cipher's key state, so start over
+    // and re-run the 12-byte header to reach the keystream for the payload.
+    let mut c = ZipCrypto::new(&pwd_bytes);
+    let mut hdr_copy = *enc_chk;
+    c.decrypt(&mut hdr_copy);
+    Ok(Some(c))
+}
+
+/// Extract entry `index` directly into `writer`, verifying exact uncompressed
+/// size and CRC-32. Directory entries write nothing and succeed.
+pub fn extract_entry_to<W: Write>(
     archive: &mut AlzArchive,
-    entry: &AlzFileEntry,
-    dest_dir: &Path,
+    index: usize,
+    writer: &mut W,
     password: Option<&str>,
-    pipe_mode: bool,
 ) -> AlzResult<()> {
-    let mut crypto = if entry.is_encrypted() {
-        let pwd = password.ok_or(AlzError::PasswordNotSet)?;
-        let enc_chk = entry.enc_check.as_ref().ok_or(AlzError::PasswordNotSet)?;
-        // ZIP keys are derived from the CP949 bytes of the password.
-        let pwd_bytes = password_to_cp949(pwd);
-        let mut c = ZipCrypto::new(&pwd_bytes);
-        if !c.check_header(
-            enc_chk,
-            entry.file_crc,
-            entry.file_time_date,
-            entry.has_data_descriptor(),
-        ) {
-            return Err(AlzError::InvalidPassword);
-        }
-        // The verify step above consumed the cipher's key state, so start over
-        // and re-run the 12-byte header to reach the keystream for the payload.
-        let mut c = ZipCrypto::new(&pwd_bytes);
-        let mut hdr_copy = *enc_chk;
-        c.decrypt(&mut hdr_copy);
-        Some(c)
-    } else {
-        None
-    };
-
-    let (file_name, rel_path) = sanitize_relative_path(&entry.file_name, entry.is_directory())?;
-
-    let dest_path = if pipe_mode {
-        dest_dir.join(&rel_path)
-    } else {
-        // Create the destination up front so `-d newdir` works and canonicalize
-        // (which requires an existing path) has something to resolve.
-        fs::create_dir_all(dest_dir)?;
-        let canonical_dest = fs::canonicalize(dest_dir)?;
-
-        if entry.is_directory() {
-            ensure_dir_no_symlink(&canonical_dest, &rel_path, &file_name)?;
-            return Ok(());
-        }
-
-        if let Some(parent_rel) = rel_path.parent() {
-            ensure_dir_no_symlink(&canonical_dest, parent_rel, &file_name)?;
-        }
-
-        let target = canonical_dest.join(&rel_path);
-        if let Some(parent) = target.parent() {
-            let canonical_parent = fs::canonicalize(parent)?;
-            if !canonical_parent.starts_with(&canonical_dest) {
-                return Err(AlzError::PathTraversal(file_name));
-            }
-        }
-
-        // Refuse pre-existing symlinks at the target path (even dangling ones).
-        match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(AlzError::PathTraversal(file_name));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(AlzError::CantOpenDestFile(e)),
-        }
-
-        target
-    };
+    let entry = archive
+        .entries
+        .get(index)
+        .ok_or(AlzError::IndexOutOfBounds {
+            index,
+            len: archive.entries.len(),
+        })?
+        .clone();
 
     if entry.is_directory() {
         return Ok(());
     }
 
+    let mut crypto = setup_crypto(&entry, password)?;
     archive.reader.seek(SeekFrom::Start(entry.data_pos))?;
     let mut limited = (&mut archive.reader).take(entry.compressed_size);
 
-    let crc = if pipe_mode {
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        let mut cw = CountingWriter {
-            inner: &mut out,
-            written: 0,
-        };
-        let crc = decompress_to(
-            &mut limited,
-            &mut cw,
-            entry,
-            entry.uncompressed_size,
-            crypto.as_mut(),
-        )?;
-        if cw.written != entry.uncompressed_size {
-            return Err(AlzError::CorruptedFile);
-        }
-        crc
-    } else {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let flag = o_nofollow_flag();
-            if flag != 0 {
-                opts.custom_flags(flag);
-            }
-        }
-        let mut file = opts.open(&dest_path).map_err(AlzError::CantOpenDestFile)?;
-        // On any decompression failure, remove the partial output file so a
-        // rejected (e.g. bomb-capped or corrupt) entry leaves nothing behind.
-        let mut cw = CountingWriter {
-            inner: &mut file,
-            written: 0,
-        };
-        let crc = match decompress_to(
-            &mut limited,
-            &mut cw,
-            entry,
-            entry.uncompressed_size,
-            crypto.as_mut(),
-        ) {
-            Ok(crc) => {
-                if cw.written != entry.uncompressed_size {
-                    drop(file);
-                    let _ = fs::remove_file(&dest_path);
-                    return Err(AlzError::CorruptedFile);
-                }
-                crc
-            }
-            Err(e) => {
-                drop(file);
-                let _ = fs::remove_file(&dest_path);
-                return Err(e);
-            }
-        };
-        file.flush().map_err(AlzError::CantOpenDestFile)?;
-        if let Some(systime) = dos_datetime_to_systime(entry.file_time_date) {
-            let _ = file.set_modified(systime);
-        }
-        drop(file);
-
-        crc
+    let mut cw = CountingWriter {
+        inner: writer,
+        written: 0,
     };
-
+    let crc = decompress_to(
+        &mut limited,
+        &mut cw,
+        &entry,
+        entry.uncompressed_size,
+        crypto.as_mut(),
+    )?;
+    if cw.written != entry.uncompressed_size {
+        return Err(AlzError::CorruptedFile);
+    }
     if crc != entry.file_crc {
-        if !pipe_mode {
-            let _ = fs::remove_file(&dest_path);
-        }
         return Err(AlzError::InvalidFileCrc {
             expected: entry.file_crc,
             got: crc,
         });
+    }
+    Ok(())
+}
+
+/// Extract entry `index` safely into `dest_dir`, enforcing path traversal,
+/// symlink/`O_NOFOLLOW`, overwrite policy, exact size, and CRC-32 checks.
+pub fn extract_entry_to_dir(
+    archive: &mut AlzArchive,
+    index: usize,
+    dest_dir: &Path,
+    options: &ExtractOptions<'_>,
+) -> AlzResult<()> {
+    let entry = archive
+        .entries
+        .get(index)
+        .ok_or(AlzError::IndexOutOfBounds {
+            index,
+            len: archive.entries.len(),
+        })?
+        .clone();
+
+    let mut crypto = setup_crypto(&entry, options.password)?;
+    let (file_name, rel_path) = sanitize_relative_path(&entry.file_name, entry.is_directory())?;
+
+    // Create the destination up front so `-d newdir` works and canonicalize
+    // (which requires an existing path) has something to resolve.
+    fs::create_dir_all(dest_dir)?;
+    let canonical_dest = fs::canonicalize(dest_dir)?;
+
+    if entry.is_directory() {
+        ensure_dir_no_symlink(&canonical_dest, &rel_path, &file_name)?;
+        return Ok(());
+    }
+
+    if let Some(parent_rel) = rel_path.parent() {
+        ensure_dir_no_symlink(&canonical_dest, parent_rel, &file_name)?;
+    }
+
+    let dest_path = canonical_dest.join(&rel_path);
+    if let Some(parent) = dest_path.parent() {
+        let canonical_parent = fs::canonicalize(parent)?;
+        if !canonical_parent.starts_with(&canonical_dest) {
+            return Err(AlzError::PathTraversal(file_name));
+        }
+    }
+
+    // Refuse pre-existing symlinks at the target path (even dangling ones) and
+    // enforce the requested overwrite policy.
+    match fs::symlink_metadata(&dest_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AlzError::PathTraversal(file_name));
+        }
+        Ok(_) => match options.overwrite {
+            OverwritePolicy::Overwrite => {}
+            OverwritePolicy::Skip => return Ok(()),
+            OverwritePolicy::Error => return Err(AlzError::AlreadyExists(dest_path)),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(AlzError::CantOpenDestFile(e)),
+    }
+
+    archive.reader.seek(SeekFrom::Start(entry.data_pos))?;
+    let mut limited = (&mut archive.reader).take(entry.compressed_size);
+
+    let mut opts = fs::OpenOptions::new();
+    match options.overwrite {
+        OverwritePolicy::Overwrite => {
+            opts.write(true).create(true).truncate(true);
+        }
+        OverwritePolicy::Skip | OverwritePolicy::Error => {
+            opts.write(true).create_new(true);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = o_nofollow_flag();
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    let mut file = match opts.open(&dest_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match options.overwrite {
+            OverwritePolicy::Skip => return Ok(()),
+            OverwritePolicy::Error => return Err(AlzError::AlreadyExists(dest_path)),
+            OverwritePolicy::Overwrite => return Err(AlzError::CantOpenDestFile(e)),
+        },
+        Err(e) => return Err(AlzError::CantOpenDestFile(e)),
+    };
+
+    // On any decompression failure, remove the partial output file so a
+    // rejected (e.g. bomb-capped or corrupt) entry leaves nothing behind.
+    let mut cw = CountingWriter {
+        inner: &mut file,
+        written: 0,
+    };
+    let crc = match decompress_to(
+        &mut limited,
+        &mut cw,
+        &entry,
+        entry.uncompressed_size,
+        crypto.as_mut(),
+    ) {
+        Ok(crc) => {
+            if cw.written != entry.uncompressed_size {
+                drop(file);
+                let _ = fs::remove_file(&dest_path);
+                return Err(AlzError::CorruptedFile);
+            }
+            crc
+        }
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&dest_path);
+            return Err(e);
+        }
+    };
+
+    if crc != entry.file_crc {
+        drop(file);
+        let _ = fs::remove_file(&dest_path);
+        return Err(AlzError::InvalidFileCrc {
+            expected: entry.file_crc,
+            got: crc,
+        });
+    }
+
+    file.flush().map_err(AlzError::CantOpenDestFile)?;
+    if let Some(systime) = dos_datetime_to_systime(entry.file_time_date) {
+        let _ = file.set_modified(systime);
     }
 
     Ok(())
@@ -347,103 +435,95 @@ fn decompress_to<R: io::Read, W: Write>(
     }
 }
 
-/// A premature end of data (missing volume or partial download), not a format
-/// error; every entry before the cut is intact.
-fn is_truncation(e: &AlzError) -> bool {
-    matches!(e, AlzError::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof)
+/// Whether `entry` matches a requested filter name (exact path, or a directory
+/// prefix such as `subdir` / `subdir/` matching `subdir/file.txt`). A filter
+/// ending with `/` only matches directory entries or descendants under that
+/// directory, never a regular file with the same stem.
+pub fn entry_matches_filter(entry: &AlzFileEntry, filter: &str) -> bool {
+    let norm_entry = entry.file_name.replace('\\', "/");
+    let norm_filter = filter.replace('\\', "/");
+    let entry_trimmed = norm_entry.trim_end_matches('/');
+
+    if let Some(dir_prefix) = norm_filter.strip_suffix('/') {
+        let dir_prefix = dir_prefix.trim_end_matches('/');
+        if dir_prefix.is_empty() {
+            return false;
+        }
+        (entry.is_directory() && entry_trimmed == dir_prefix)
+            || norm_entry
+                .strip_prefix(dir_prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        entry_trimmed == norm_filter
+            || norm_entry
+                .strip_prefix(norm_filter.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
-/// Extract all entries. Returns `Ok(true)` when every entry was written, or
-/// `Ok(false)` when the archive was truncated: the complete files before the
-/// cut are kept and a warning is printed.
+/// Return entry indices matching any of `files`. Fails with
+/// [`AlzError::FileNotFound`] if any requested name matches no entry.
+pub fn resolve_filter_indices(archive: &AlzArchive, files: &[String]) -> AlzResult<Vec<usize>> {
+    for name in files {
+        if !archive
+            .entries
+            .iter()
+            .any(|e| entry_matches_filter(e, name))
+        {
+            return Err(AlzError::FileNotFound(name.clone()));
+        }
+    }
+    let indices = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| files.iter().any(|f| entry_matches_filter(e, f)))
+        .map(|(i, _)| i)
+        .collect();
+    Ok(indices)
+}
+
+/// Extract all entries safely into `dest_dir`.
+///
+/// Returns `Ok(true)` when every entry was extracted completely, or `Ok(false)`
+/// when the archive was truncated (complete entries before the cut are kept).
 pub fn extract_all(
     archive: &mut AlzArchive,
     dest_dir: &Path,
-    password: Option<&str>,
-    pipe_mode: bool,
-    quiet: bool,
+    options: &ExtractOptions<'_>,
 ) -> AlzResult<bool> {
-    let entries: Vec<AlzFileEntry> = archive.entries.clone();
-    let total = entries.len();
-    for (done, entry) in entries.iter().enumerate() {
-        if !quiet && !pipe_mode {
-            eprint!(
-                "\nextracting : {} ({}bytes) ",
-                sanitize_control_chars(&entry.file_name),
-                entry.uncompressed_size
-            );
-        }
-        match extract_entry(archive, entry, dest_dir, password, pipe_mode) {
-            Ok(()) => {
-                if !quiet && !pipe_mode {
-                    eprint!(".. ok");
-                }
-            }
-            Err(ref e) if is_truncation(e) => {
-                eprintln!(
-                    "\nwarning: archive truncated after {done} of {total} files \
-                     (missing split volume?); kept the complete files"
-                );
-                return Ok(false);
-            }
+    for i in 0..archive.entries.len() {
+        match extract_entry_to_dir(archive, i, dest_dir, options) {
+            Ok(()) => {}
+            Err(ref e) if e.is_truncation() => return Ok(false),
             Err(e) => return Err(e),
         }
     }
-    // The index itself may have ended on a truncated header, so there is no cut
-    // mid-entry to report above yet the archive is still incomplete.
-    if archive.truncated {
-        eprintln!(
-            "\nwarning: archive truncated (missing split volume?); \
-             kept the {total} complete files"
-        );
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!archive.truncated)
 }
 
-/// Extract specific files by name.
+/// Extract entries matching `file_names` safely into `dest_dir`.
+///
+/// Validates that every requested name matches at least one entry before
+/// extracting (`Err(AlzError::FileNotFound)` if unmatched). Extracts all
+/// matching entries (including duplicates and directory prefixes).
+/// Returns `Ok(true)` if complete, or `Ok(false)` if a matched entry was
+/// truncated.
 pub fn extract_files(
     archive: &mut AlzArchive,
     dest_dir: &Path,
     file_names: &[String],
-    password: Option<&str>,
-    pipe_mode: bool,
-    quiet: bool,
+    options: &ExtractOptions<'_>,
 ) -> AlzResult<bool> {
-    let entries: Vec<AlzFileEntry> = archive.entries.clone();
-    let mut all_matched = true;
-    for name in file_names {
-        if let Some(entry) = entries.iter().find(|e| e.file_name == *name) {
-            if !quiet && !pipe_mode {
-                eprint!(
-                    "\nextracting : {} ({}bytes) ",
-                    sanitize_control_chars(&entry.file_name),
-                    entry.uncompressed_size
-                );
-            }
-            match extract_entry(archive, entry, dest_dir, password, pipe_mode) {
-                Ok(()) => {
-                    if !quiet && !pipe_mode {
-                        eprint!(".. ok");
-                    }
-                }
-                Err(ref e) if is_truncation(e) => {
-                    eprintln!(
-                        "\nwarning: {name} is truncated (missing split volume?); \
-                         its data is incomplete"
-                    );
-                    return Ok(false);
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            all_matched = false;
-            if !quiet && !pipe_mode {
-                eprintln!("\nfilename not matched : {}", sanitize_control_chars(name));
-            }
+    let indices = resolve_filter_indices(archive, file_names)?;
+    for i in indices {
+        match extract_entry_to_dir(archive, i, dest_dir, options) {
+            Ok(()) => {}
+            Err(ref e) if e.is_truncation() => return Ok(false),
+            Err(e) => return Err(e),
         }
     }
-    Ok(all_matched)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -497,5 +577,40 @@ mod tests {
                 "should allow {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn filter_handles_exact_dir_prefix_and_trailing_slash() {
+        let make = |name: &str, is_dir: bool| AlzFileEntry {
+            file_name: name.to_string(),
+            file_attribute: if is_dir {
+                crate::archive::ATTR_DIRECTORY
+            } else {
+                crate::archive::ATTR_ARCHIVE
+            },
+            file_time_date: 0,
+            file_descriptor: 0,
+            compression_method: CompressionMethod::Store,
+            file_crc: 0,
+            compressed_size: 0,
+            uncompressed_size: 0,
+            data_pos: 0,
+            enc_check: None,
+        };
+
+        let file = make("text.txt", false);
+        let nested = make("subdir/a.txt", false);
+        let dir = make("subdir/", true);
+
+        assert!(entry_matches_filter(&file, "text.txt"));
+        assert!(!entry_matches_filter(&file, "text.txt/"));
+        assert!(entry_matches_filter(&nested, "subdir"));
+        assert!(entry_matches_filter(&nested, "subdir/"));
+        assert!(entry_matches_filter(&dir, "subdir"));
+        assert!(entry_matches_filter(&dir, "subdir/"));
+        assert!(!entry_matches_filter(
+            &make("subdir2/a.txt", false),
+            "subdir"
+        ));
     }
 }

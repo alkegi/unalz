@@ -1,9 +1,11 @@
 //! Error type returned across the crate.
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// An error from opening, parsing, or extracting an ALZ archive.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AlzError {
     /// The input does not start with an ALZ signature.
     NotAlzFile,
@@ -43,6 +45,17 @@ pub enum AlzError {
     InvalidPassword,
     /// An entry name would escape the destination directory.
     PathTraversal(String),
+    /// A requested entry name matched no entry in the archive.
+    FileNotFound(String),
+    /// The entry index is out of range for the archive.
+    IndexOutOfBounds {
+        /// Requested entry index.
+        index: usize,
+        /// Number of entries in the archive.
+        len: usize,
+    },
+    /// A destination file already exists under [`crate::OverwritePolicy::Error`].
+    AlreadyExists(PathBuf),
     /// An underlying I/O error.
     Io(std::io::Error),
 }
@@ -77,6 +90,11 @@ impl fmt::Display for AlzError {
             Self::PasswordNotSet => write!(f, "password was not set"),
             Self::InvalidPassword => write!(f, "invalid password"),
             Self::PathTraversal(p) => write!(f, "path traversal blocked: {p}"),
+            Self::FileNotFound(name) => write!(f, "file not found in archive: {name}"),
+            Self::IndexOutOfBounds { index, len } => {
+                write!(f, "entry index {index} out of bounds (len {len})")
+            }
+            Self::AlreadyExists(p) => write!(f, "destination already exists: {}", p.display()),
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -92,9 +110,22 @@ impl AlzError {
             if e.kind() == std::io::ErrorKind::BrokenPipe
         )
     }
+
+    /// True when this error represents a premature EOF from a truncated
+    /// archive or missing split volume.
+    pub fn is_truncation(&self) -> bool {
+        matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    }
 }
 
-impl std::error::Error for AlzError {}
+impl std::error::Error for AlzError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CantOpenFile(e) | Self::CantOpenDestFile(e) | Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for AlzError {
     fn from(e: std::io::Error) -> Self {
@@ -102,4 +133,5 @@ impl From<std::io::Error> for AlzError {
     }
 }
 
+/// Convenience `Result` alias using [`AlzError`].
 pub type AlzResult<T> = Result<T, AlzError>;
