@@ -2,25 +2,170 @@
 
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::archive::{AlzArchive, AlzFileEntry, CompressionMethod};
 use crate::crypto::ZipCrypto;
 use crate::decompress::{bzip2, deflate, raw};
 use crate::dostime::dos_datetime_to_systime;
-use crate::encoding::password_to_cp949;
+use crate::encoding::{password_to_cp949, sanitize_control_chars};
 use crate::error::{AlzError, AlzResult};
 
-/// Reject paths that could escape the destination directory: parent-dir
-/// (`..`) components, absolute roots, or Windows drive prefixes. Backslashes
-/// are normalized to `/` by callers before this check.
-fn has_unsafe_components(path: &Path) -> bool {
-    path.components().any(|c| {
-        matches!(
-            c,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
         )
-    })
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        0x20000
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        0x80000
+    }
+    #[cfg(target_os = "aix")]
+    {
+        0x1000000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        target_os = "aix"
+    )))]
+    {
+        0
+    }
+}
+
+/// Normalize an entry path, strip control characters, and rebuild a relative
+/// path strictly from `Component::Normal` components. Rejects traversal (`..`),
+/// absolute roots, Windows prefixes, nameless/dot paths (`.`, `./.`), and
+/// non-directory entries ending with `/` or `/.`.
+fn sanitize_relative_path(name: &str, is_dir: bool) -> AlzResult<(String, PathBuf)> {
+    let normalized = sanitize_control_chars(&name.replace('\\', "/"));
+
+    if !is_dir && (normalized.ends_with('/') || normalized.ends_with("/.")) {
+        return Err(AlzError::PathTraversal(normalized));
+    }
+
+    let mut rel = PathBuf::new();
+    let mut has_normal = false;
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(c) => {
+                rel.push(c);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AlzError::PathTraversal(normalized));
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err(AlzError::PathTraversal(normalized));
+    }
+
+    Ok((normalized, rel))
+}
+
+/// Walk `rel_dir` inside `base`, refusing any pre-existing symlink component
+/// before creating child directories.
+fn ensure_dir_no_symlink(base: &Path, rel_dir: &Path, display_name: &str) -> AlzResult<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel_dir.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AlzError::PathTraversal(display_name.to_string()));
+                }
+                if !meta.is_dir() {
+                    return Err(AlzError::CantOpenDestFile(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} exists and is not a directory", cur.display()),
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur).map_err(AlzError::CantOpenDestFile)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(AlzError::PathTraversal(display_name.to_string()));
+                    }
+                    if !meta.is_dir() {
+                        return Err(AlzError::CantOpenDestFile(create_err));
+                    }
+                }
+                Err(create_err) => return Err(AlzError::CantOpenDestFile(create_err)),
+            },
+            Err(e) => return Err(AlzError::CantOpenDestFile(e)),
+        }
+    }
+    Ok(())
+}
+
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Extract a single file entry from the archive.
@@ -55,39 +200,47 @@ pub fn extract_entry(
         None
     };
 
-    let file_name = entry.file_name.replace('\\', "/");
+    let (file_name, rel_path) = sanitize_relative_path(&entry.file_name, entry.is_directory())?;
 
-    // Security: reject parent-dir (`..`) traversal and absolute paths up
-    // front, before touching the filesystem.
-    if has_unsafe_components(Path::new(&file_name)) {
-        return Err(AlzError::PathTraversal(file_name));
-    }
-
-    let dest_path = dest_dir.join(&file_name);
-
-    // Defense in depth: confirm the resolved path stays inside dest_dir,
-    // catching escapes via a symlinked destination directory.
-    if !pipe_mode {
+    let dest_path = if pipe_mode {
+        dest_dir.join(&rel_path)
+    } else {
         // Create the destination up front so `-d newdir` works and canonicalize
         // (which requires an existing path) has something to resolve.
         fs::create_dir_all(dest_dir)?;
         let canonical_dest = fs::canonicalize(dest_dir)?;
-        // dest_path may not exist yet; resolve via its parent directory.
-        let resolved = if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-            fs::canonicalize(parent)?.join(dest_path.file_name().unwrap_or_default())
-        } else {
-            dest_path.clone()
-        };
-        if !resolved.starts_with(&canonical_dest) {
-            return Err(AlzError::PathTraversal(file_name));
+
+        if entry.is_directory() {
+            ensure_dir_no_symlink(&canonical_dest, &rel_path, &file_name)?;
+            return Ok(());
         }
-    }
+
+        if let Some(parent_rel) = rel_path.parent() {
+            ensure_dir_no_symlink(&canonical_dest, parent_rel, &file_name)?;
+        }
+
+        let target = canonical_dest.join(&rel_path);
+        if let Some(parent) = target.parent() {
+            let canonical_parent = fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_dest) {
+                return Err(AlzError::PathTraversal(file_name));
+            }
+        }
+
+        // Refuse pre-existing symlinks at the target path (even dangling ones).
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AlzError::PathTraversal(file_name));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(AlzError::CantOpenDestFile(e)),
+        }
+
+        target
+    };
 
     if entry.is_directory() {
-        if !pipe_mode {
-            fs::create_dir_all(&dest_path)?;
-        }
         return Ok(());
     }
 
@@ -97,25 +250,54 @@ pub fn extract_entry(
     let crc = if pipe_mode {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        decompress_to(
+        let mut cw = CountingWriter {
+            inner: &mut out,
+            written: 0,
+        };
+        let crc = decompress_to(
             &mut limited,
-            &mut out,
+            &mut cw,
             entry,
             entry.uncompressed_size,
             crypto.as_mut(),
-        )?
+        )?;
+        if cw.written != entry.uncompressed_size {
+            return Err(AlzError::CorruptedFile);
+        }
+        crc
     } else {
-        let mut file = fs::File::create(&dest_path).map_err(AlzError::CantOpenDestFile)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flag = o_nofollow_flag();
+            if flag != 0 {
+                opts.custom_flags(flag);
+            }
+        }
+        let mut file = opts.open(&dest_path).map_err(AlzError::CantOpenDestFile)?;
         // On any decompression failure, remove the partial output file so a
         // rejected (e.g. bomb-capped or corrupt) entry leaves nothing behind.
+        let mut cw = CountingWriter {
+            inner: &mut file,
+            written: 0,
+        };
         let crc = match decompress_to(
             &mut limited,
-            &mut file,
+            &mut cw,
             entry,
             entry.uncompressed_size,
             crypto.as_mut(),
         ) {
-            Ok(crc) => crc,
+            Ok(crc) => {
+                if cw.written != entry.uncompressed_size {
+                    drop(file);
+                    let _ = fs::remove_file(&dest_path);
+                    return Err(AlzError::CorruptedFile);
+                }
+                crc
+            }
             Err(e) => {
                 drop(file);
                 let _ = fs::remove_file(&dest_path);
@@ -187,7 +369,8 @@ pub fn extract_all(
         if !quiet && !pipe_mode {
             eprint!(
                 "\nextracting : {} ({}bytes) ",
-                entry.file_name, entry.uncompressed_size
+                sanitize_control_chars(&entry.file_name),
+                entry.uncompressed_size
             );
         }
         match extract_entry(archive, entry, dest_dir, password, pipe_mode) {
@@ -234,7 +417,8 @@ pub fn extract_files(
             if !quiet && !pipe_mode {
                 eprint!(
                     "\nextracting : {} ({}bytes) ",
-                    entry.file_name, entry.uncompressed_size
+                    sanitize_control_chars(&entry.file_name),
+                    entry.uncompressed_size
                 );
             }
             match extract_entry(archive, entry, dest_dir, password, pipe_mode) {
@@ -255,7 +439,7 @@ pub fn extract_files(
         } else {
             all_matched = false;
             if !quiet && !pipe_mode {
-                eprintln!("\nfilename not matched : {name}");
+                eprintln!("\nfilename not matched : {}", sanitize_control_chars(name));
             }
         }
     }
@@ -268,12 +452,50 @@ mod tests {
 
     #[test]
     fn unsafe_components_are_rejected() {
-        // Callers normalize '\\' to '/' before this check.
-        for p in ["../etc", "a/../../b", "..", "a/..", "/etc/passwd"] {
-            assert!(has_unsafe_components(Path::new(p)), "should reject {p}");
+        for p in [
+            "../etc",
+            "a/../../b",
+            "..",
+            "a/..",
+            "/etc/passwd",
+            ".",
+            "./.",
+            "",
+            "\x1b\0\r\n",
+            "a/.",
+        ] {
+            assert!(
+                sanitize_relative_path(p, false).is_err(),
+                "should reject {p:?}"
+            );
         }
+        assert!(
+            sanitize_relative_path("dir/", false).is_err(),
+            "should reject non-dir trailing slash"
+        );
+        assert!(
+            sanitize_relative_path("dir\\", false).is_err(),
+            "should reject non-dir trailing backslash"
+        );
+        assert_eq!(
+            sanitize_relative_path("dir/", true).unwrap().1,
+            Path::new("dir")
+        );
+        assert_eq!(
+            sanitize_relative_path("./a/./b.txt", false).unwrap().1,
+            Path::new("a/b.txt")
+        );
+        assert_eq!(
+            sanitize_relative_path("ev\x00il\x1b[2J.txt", false)
+                .unwrap()
+                .1,
+            Path::new("evil[2J.txt")
+        );
         for p in ["a/b/c.txt", "한글.txt", "deep/dir/file", "a.b/c"] {
-            assert!(!has_unsafe_components(Path::new(p)), "should allow {p}");
+            assert!(
+                sanitize_relative_path(p, false).is_ok(),
+                "should allow {p:?}"
+            );
         }
     }
 }
