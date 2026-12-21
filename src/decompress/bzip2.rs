@@ -83,10 +83,11 @@ fn decode_probe(std_stream: &[u8], out: &mut Vec<u8>, cap: u64) -> AlzResult<u64
         input_pos += consumed;
 
         if produced > 0 {
-            produced_total += produced as u64;
-            if produced_total > cap {
+            let produced_u64 = produced as u64;
+            if produced_u64 > cap.saturating_sub(produced_total) {
                 return Err(AlzError::UncompressedSizeExceeded { limit: cap });
             }
+            produced_total += produced_u64;
             out.extend_from_slice(&tmp[..produced]);
         }
 
@@ -126,19 +127,18 @@ pub fn extract_bzip2<R: Read, W: Write>(
     // decode attempts for one block.
     const MAX_CANDIDATES_PER_BLOCK: u32 = 4096;
 
-    let mut alz_data = Vec::new();
-    let read = reader
-        .take(MAX_BZ2_COMPRESSED + 1)
-        .read_to_end(&mut alz_data)?;
-    if read as u64 > MAX_BZ2_COMPRESSED {
+    if compressed_size > MAX_BZ2_COMPRESSED {
         return Err(AlzError::Bzip2Failed(
             "compressed size exceeds limit".into(),
         ));
     }
+
+    let mut alz_data = Vec::new();
+    let read = reader.take(compressed_size).read_to_end(&mut alz_data)?;
     // read_to_end never errors on a short read, so a truncated entry surfaces as
     // fewer bytes than the header declared. Report it as EOF so the truncation
     // recovery path (which store and deflate reach via read_exact) also applies.
-    if compressed_size > 0 && (read as u64) < compressed_size {
+    if (read as u64) < compressed_size {
         return Err(AlzError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
     }
     if let Some(ref mut c) = crypto {
@@ -154,12 +154,15 @@ pub fn extract_bzip2<R: Read, W: Write>(
     let mut hasher = crc32fast::Hasher::new();
     let mut produced_total: u64 = 0;
     let mut pos = 0usize; // bit position
+    let mut seen_eos = false;
 
     // Read the 4-byte marker at the current bit position each iteration; a
-    // missing marker (fewer than 32 bits left) ends the stream.
+    // missing marker (fewer than 32 bits left) ends the loop and is rejected
+    // below if EOS was never seen.
     while let Some(marker) = peek32(&alz_data, pos) {
         pos += 32;
         if marker == ALZ_EOS_MAGIC_U32 {
+            seen_eos = true;
             break;
         }
         if marker != ALZ_BLOCK_MAGIC_U32 {
@@ -179,7 +182,7 @@ pub fn extract_bzip2<R: Read, W: Write>(
                 return Err(AlzError::Bzip2Failed("block boundary not found".into()));
             }
             let cand = next_marker(&alz_data, search_from).unwrap_or(total_bits);
-            probe_bytes += ((cand - block_start) / 8) as u64;
+            probe_bytes = probe_bytes.saturating_add(((cand - block_start) / 8) as u64);
             if probe_bytes > probe_budget {
                 return Err(AlzError::Bzip2Failed(
                     "bzip2 boundary search exceeded work budget".into(),
@@ -201,16 +204,23 @@ pub fn extract_bzip2<R: Read, W: Write>(
             search_from = cand + 1;
         };
 
-        produced_total += block_out.len() as u64;
-        if produced_total > max_output {
+        let block_len = block_out.len() as u64;
+        if block_len > max_output.saturating_sub(produced_total) {
             return Err(AlzError::UncompressedSizeExceeded { limit: max_output });
         }
+        produced_total += block_len;
         hasher.update(&block_out);
         writer
             .write_all(&block_out)
             .map_err(AlzError::CantOpenDestFile)?;
 
         pos = block_end;
+    }
+
+    if !seen_eos {
+        return Err(AlzError::Bzip2Failed(
+            "missing bzip2 end-of-stream marker".into(),
+        ));
     }
 
     Ok(hasher.finalize())

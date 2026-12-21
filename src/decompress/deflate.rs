@@ -57,10 +57,11 @@ pub fn extract_deflate<R: Read, W: Write>(
         in_avail -= consumed;
 
         if produced > 0 {
-            produced_total += produced as u64;
-            if produced_total > max_output {
+            let produced_u64 = produced as u64;
+            if produced_u64 > max_output.saturating_sub(produced_total) {
                 return Err(AlzError::UncompressedSizeExceeded { limit: max_output });
             }
+            produced_total += produced_u64;
             hasher.update(&out_buf[..produced]);
             writer
                 .write_all(&out_buf[..produced])
@@ -72,7 +73,9 @@ pub fn extract_deflate<R: Read, W: Write>(
         }
 
         if in_avail == 0 && remaining == 0 && produced == 0 {
-            break;
+            return Err(AlzError::InflateFailed(
+                "unexpected end of deflate stream".into(),
+            ));
         }
     }
 
